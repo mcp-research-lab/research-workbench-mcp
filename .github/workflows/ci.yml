@@ -19,6 +19,9 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.11", "3.12"]
 
+    env:
+      PYTHONUNBUFFERED: "1"
+
     steps:
       - uses: actions/checkout@v4
 
@@ -32,6 +35,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Native Extension Import Smoke Check
+        run: |
+          python -X faulthandler -u -c "
+          import platform, sys
+          print('Platform:', platform.platform(), platform.machine(), sys.version, flush=True)
+          for mod in ['sqlite3', 'numpy', 'lxml.etree', 'pymupdf', 'pymupdf4llm', 'trafilatura', 'bs4', 'pydantic', 'httpx', 'mcp', 'research_workbench.app']:
+              print('Importing', mod, '...', end=' ', flush=True)
+              __import__(mod)
+              print('OK', flush=True)
+          "
+
       - name: AOA Architecture Fitness Check
         run: python scripts/check_architecture.py
 
@@ -42,4 +56,4 @@ jobs:
         run: mypy src
 
       - name: Offline Test Suite (warnings as errors)
-        run: python -X faulthandler -m pytest -W error -v
+        run: python -X faulthandler -u -m pytest -W error -v -s
