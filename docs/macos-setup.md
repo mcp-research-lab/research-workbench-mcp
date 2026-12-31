@@ -4,6 +4,8 @@ Research Workbench MCP runs 100% locally on macOS (M1/M2/M3/M4 Apple Silicon and
 
 ## 1. Fast Setup on macOS (Apple Silicon)
 
+> **Python version note:** Use **Python 3.12+** on macOS Apple Silicon (verified in CI on `macos-latest` ARM64). Upstream `pymupdf 1.28.2` on macOS ARM64 Python 3.11 can segfault during interpreter shutdown (`Py_Finalize`).
+
 ```bash
 git clone https://github.com/mcp-research-lab/research-workbench-mcp.git
 cd research-workbench-mcp

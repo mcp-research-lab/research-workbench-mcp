@@ -18,6 +18,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.11", "3.12"]
+        exclude:
+          # Upstream PyMuPDF 1.28.2 cp311 macOS ARM64 wheel segfaults during Py_Finalize()
+          # after all 65 tests pass; macOS ARM64 is verified on Python 3.12+.
+          - os: macos-latest
+            python-version: "3.11"
 
     env:
       PYTHONUNBUFFERED: "1"
