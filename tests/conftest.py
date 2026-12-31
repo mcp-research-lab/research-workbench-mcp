@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
 import httpx
-import pymupdf
 import pytest
 
 from research_workbench.app import AppContainer, build_container
 from research_workbench.config import Settings
 from research_workbench.retrieval import HashedNgramEmbedder, LexicalOverlapReranker
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message=r"builtin type (?:SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
+        category=DeprecationWarning,
+    )
+    import pymupdf
 
 
 def make_test_pdf_bytes(

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import sys
+import warnings
 from typing import Any
-
-import pymupdf
 
 from research_workbench.domain import (
     DocumentOutlineItem,
@@ -17,6 +18,14 @@ from research_workbench.domain import (
 )
 from research_workbench.ingestion.html_parser import extract_markdown_outline
 from research_workbench.ingestion.ooxml_utils import url_filename_fallback
+
+with warnings.catch_warnings(), contextlib.redirect_stdout(sys.stderr):
+    warnings.filterwarnings(
+        "ignore",
+        message=r"builtin type (?:SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
+        category=DeprecationWarning,
+    )
+    import pymupdf
 
 _SUPPORTED_EXTS = (".epub", ".fb2", ".xps")
 

@@ -6,9 +6,8 @@ import contextlib
 import hashlib
 import re
 import sys
+import warnings
 from typing import Any
-
-import pymupdf
 
 from research_workbench.domain import (
     DocumentOutlineItem,
@@ -21,6 +20,16 @@ from research_workbench.domain import (
 )
 from research_workbench.ingestion.html_parser import extract_markdown_outline
 from research_workbench.ingestion.ooxml_utils import url_filename_fallback
+
+# PyMuPDF's SWIG C-extension emits a DeprecationWarning during PyInit__mupdf on Python 3.11/3.12
+# (especially macOS ARM64), which causes SIGSEGV inside SWIG init if `-W error` converts it to an exception.
+with warnings.catch_warnings(), contextlib.redirect_stdout(sys.stderr):
+    warnings.filterwarnings(
+        "ignore",
+        message=r"builtin type (?:SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
+        category=DeprecationWarning,
+    )
+    import pymupdf
 
 _PAGE_MARKER_STRIP_RE = re.compile(r"<!--\s*PAGE\s+\d+\s*-->")
 _GENERIC_HEADINGS = frozenset(
