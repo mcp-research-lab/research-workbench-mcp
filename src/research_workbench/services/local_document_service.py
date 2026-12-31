@@ -100,7 +100,9 @@ class LocalDocumentService:
                 )
             refresh_note = f"Local file changed on disk; refreshed existing source '{existing.source_id}'."
 
-        doc = await asyncio.to_thread(self._pipeline.parse_payload, payload)
+        # Run parsing on the calling thread: PyMuPDF's underlying C library (MuPDF) is not
+        # safe to initialize/use across ephemeral ThreadPoolExecutor threads on macOS ARM64.
+        doc = self._pipeline.parse_payload(payload)
 
         if existing is None and not force_refresh and len(doc.markdown.strip()) >= 50:
             same_hash = self._store.find_source_by_hash(session_id, doc.content_sha256)
