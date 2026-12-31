@@ -1,0 +1,4 @@
+# Local container limiter configuration (disabled in settings.yml for localhost-only research MCP)
+[botdetection.ip_limit]
+filter_link_local = false
+link_token = false

@@ -1,0 +1,19 @@
+# Optional Compose override (requires Docker Compose >= 2.24 for `!reset`) that enables
+# the Crawl4AI JS-rendering browser sidecar and automatically wires
+# RW_CRAWL4AI_URL=http://crawl4ai:11235 into research-mcp.
+#
+# Usage (identical on bash and PowerShell):
+#   docker compose -f docker-compose.yml -f docker-compose.browser.yml up -d --build
+#
+# For older Docker Compose (< 2.24), use `--profile browser` with explicit env var:
+#   RW_CRAWL4AI_URL=http://crawl4ai:11235 docker compose --profile browser up -d --build
+services:
+  crawl4ai:
+    profiles: !reset []
+
+  research-mcp:
+    depends_on:
+      - searxng
+      - crawl4ai
+    environment:
+      - RW_CRAWL4AI_URL=${RW_CRAWL4AI_URL:-http://crawl4ai:11235}

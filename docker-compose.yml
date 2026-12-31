@@ -1,0 +1,84 @@
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: rw-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./docker/searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8888/
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-local-research-workbench-dev-secret-change-me}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  research-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_SEMANTIC: "true"
+        PREWARM_MODELS: "false"
+    container_name: rw-research-mcp
+    restart: unless-stopped
+    depends_on:
+      - searxng
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - rw_data:/app/data
+      - rw_models:/app/models_cache
+      # Optional: mount a host documents folder read-only for local PDF/DOCX/PPTX/XLSX ingestion
+      # - ./documents:/app/documents:ro
+    environment:
+      - RW_DATA_DIR=/app/data
+      - RW_MODEL_CACHE_DIR=/app/models_cache
+      - RW_SEARXNG_URL=http://searxng:8080
+      - RW_OPENALEX_MAILTO=${RW_OPENALEX_MAILTO:-}
+      - RW_SEMANTIC_SCHOLAR_API_KEY=${RW_SEMANTIC_SCHOLAR_API_KEY:-}
+      - RW_GITHUB_TOKEN=${RW_GITHUB_TOKEN:-}
+      # Set to http://crawl4ai:11235 when enabling the browser profile (or use docker-compose.browser.yml)
+      - RW_CRAWL4AI_URL=${RW_CRAWL4AI_URL:-}
+      - RW_CRAWL4AI_API_TOKEN=${RW_CRAWL4AI_API_TOKEN:-}
+      - RW_DIRECT_DOMAINS=${RW_DIRECT_DOMAINS:-}
+      - RW_LOCAL_ROOTS=${RW_LOCAL_ROOTS:-}
+      - RW_ALLOW_UNRESTRICTED_LOCAL_FILES=${RW_ALLOW_UNRESTRICTED_LOCAL_FILES:-false}
+      - RW_ENABLE_LOCAL_OCR=${RW_ENABLE_LOCAL_OCR:-false}
+      - RW_EMBEDDING_BACKEND=${RW_EMBEDDING_BACKEND:-auto}
+      - RW_RERANKER_BACKEND=${RW_RERANKER_BACKEND:-auto}
+      - RW_ONNX_PROVIDERS=${RW_ONNX_PROVIDERS:-auto}
+      - RW_ONNX_THREADS=${RW_ONNX_THREADS:-}
+      - RW_MCP_TRANSPORT=streamable-http
+      - RW_MCP_HOST=0.0.0.0
+      - RW_MCP_PORT=8080
+      - RW_LOG_LEVEL=INFO
+
+  # Optional JS-rendering browser sidecar:
+  #   Recommended (auto-wires RW_CRAWL4AI_URL=http://crawl4ai:11235):
+  #     docker compose -f docker-compose.yml -f docker-compose.browser.yml up -d --build
+  #   Or with --profile browser + explicit env var:
+  #     RW_CRAWL4AI_URL=http://crawl4ai:11235 docker compose --profile browser up -d --build
+  #   Or sidecars-only for local stdio MCP (then set RW_CRAWL4AI_URL=http://127.0.0.1:11235):
+  #     docker compose --profile browser up -d searxng crawl4ai
+  crawl4ai:
+    image: unclecode/crawl4ai:${CRAWL4AI_IMAGE_TAG:-0.6.3}
+    container_name: rw-crawl4ai
+    profiles: ["browser"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11235:11235"
+    shm_size: "1gb"
+
+volumes:
+  rw_data:
+  rw_models:

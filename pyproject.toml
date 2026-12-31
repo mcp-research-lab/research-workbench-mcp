@@ -1,0 +1,101 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "research-workbench-mcp"
+version = "0.2.0"
+description = "Free self-hosted, agent-oriented MCP Research & Local Document Workbench (multi-source discovery, local & remote PDF/DOCX/PPTX/XLSX/CSV/EPUB/HTML/JS ingestion, citation snowballing, local SQLite FTS5 + ONNX Micro-RAG, evidence tracking & dossier export)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "MCP Research Lab Contributors" }]
+keywords = ["mcp", "research", "rag", "documents", "searxng", "openalex", "arxiv", "fastmcp"]
+
+[project.urls]
+Homepage = "https://github.com/mcp-research-lab/research-workbench-mcp"
+Repository = "https://github.com/mcp-research-lab/research-workbench-mcp"
+Issues = "https://github.com/mcp-research-lab/research-workbench-mcp/issues"
+
+dependencies = [
+    "mcp>=1.6.0,<2.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "pydantic-settings>=2.5.0,<3.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "charset-normalizer>=3.3.0,<4.0.0",
+    "trafilatura>=1.12.0,<3.0.0",
+    "beautifulsoup4>=4.12.0,<5.0.0",
+    "lxml>=5.2.0,<7.0.0",
+    "pymupdf>=1.24.0,<2.0.0",
+    "pymupdf4llm>=0.0.17,<1.0.0",
+    "numpy>=1.26.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+semantic = [
+    "fastembed>=0.4.0,<1.0.0",
+]
+ocr = [
+    "rapidocr-onnxruntime>=1.3.0,<3.0.0",
+]
+browser = [
+    "playwright>=1.48.0,<2.0.0",
+]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "pytest-asyncio>=0.24.0,<1.0.0",
+    "ruff>=0.7.0,<1.0.0",
+    "mypy>=1.12.0,<2.0.0",
+]
+all = [
+    "research-workbench-mcp[semantic,ocr,dev]",
+]
+
+[project.scripts]
+research-mcp = "research_workbench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/research_workbench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: marks tests that perform real network requests (deselected by default via -m 'not live')",
+    "semantic: marks tests that load real ONNX models via fastembed",
+]
+addopts = "-q -m 'not live'"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "W"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+warn_return_any = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = [
+    "trafilatura.*",
+    "pymupdf.*",
+    "fitz.*",
+    "pymupdf4llm.*",
+    "fastembed.*",
+    "bs4.*",
+    "playwright.*",
+    "rapidocr_onnxruntime.*",
+    "onnxruntime.*",
+]
+ignore_missing_imports = true
