@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 from pathlib import Path
 
 from research_workbench.domain import (
@@ -37,7 +39,16 @@ def _is_link_or_junction(path: Path) -> bool:
     if path.is_symlink():
         return True
     is_junction = getattr(path, "is_junction", None)
-    return bool(callable(is_junction) and is_junction())
+    if callable(is_junction) and is_junction():
+        return True
+    # Python 3.11 on Windows lacks Path.is_junction(); check NTFS reparse-point attribute via lstat.
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(attrs & reparse_flag)
 
 
 def _unlink_link_or_junction(path: Path) -> None:
