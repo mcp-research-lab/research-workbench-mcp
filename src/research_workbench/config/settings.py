@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -97,6 +97,13 @@ class Settings(BaseSettings):
         description="Optional CPU thread count override for local ONNX embedding/reranker models.",
     )
 
+    @field_validator("onnx_threads", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     # Local document ingestion sandbox & optional OCR
     local_roots: str = Field(
         default="",
@@ -177,6 +184,8 @@ class Settings(BaseSettings):
                 loaded = json.loads(raw)
                 if isinstance(loaded, list):
                     items = [str(item).strip() for item in loaded if str(item).strip()]
+                else:
+                    items = [raw]
             except json.JSONDecodeError:
                 items = [raw]
         elif ";" in raw:

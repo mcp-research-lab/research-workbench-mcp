@@ -1,4 +1,4 @@
-"""XLSX (Excel OOXML) parser converting sheets into page-annotated Markdown tables."""
+"""XLSX (Excel OOXML) parser supporting transitional/strict OOXML, dates/times, and formulas."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta
+from typing import Literal
 
 from research_workbench.domain import (
     FetchedPayload,
@@ -17,8 +18,13 @@ from research_workbench.domain import (
 )
 from research_workbench.ingestion.html_parser import extract_markdown_outline
 from research_workbench.ingestion.ooxml_utils import (
+    attr_local,
     extract_ooxml_core_metadata,
+    find_child,
+    find_zip_member,
     format_markdown_table,
+    iter_children,
+    local_name,
     parse_relationships,
     parse_xml_bytes,
     read_zip_member,
@@ -27,14 +33,22 @@ from research_workbench.ingestion.ooxml_utils import (
     url_filename_fallback,
 )
 
-_S_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_S = f"{{{_S_NS}}}"
-_R = f"{{{_R_NS}}}"
 _XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _CELL_COL_RE = re.compile(r"^([A-Za-z]+)")
-_BUILTIN_DATE_NUMFMTS = frozenset({14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47})
-_DATE_FMT_TOKEN_RE = re.compile(r"(?:^|[^a-zA-Z])[ymdhsYMDHS]{2,4}")
+_BUILTIN_DATE_NUMFMTS = frozenset({14, 15, 16, 17, 22})
+_BUILTIN_TIME_NUMFMTS = frozenset({18, 19, 20, 21, 45, 46, 47})
+_ELAPSED_TIME_RE = re.compile(r"\[(?:h{1,2}|m{1,2}|s{1,2})\]", re.IGNORECASE)
+_DATE_TOKEN_RE = re.compile(
+    r"(?:^|[^a-zA-Z])(?:y{2,4}|d{2,4}|m{3,4})(?=$|[^a-zA-Z])"
+    r"|(?:^|[^a-zA-Z])[dm](?:[/-][dm]|[/.-]y)"
+    r"|(?:y[/.-][dm])",
+    re.IGNORECASE,
+)
+_TIME_TOKEN_RE = re.compile(
+    r"(?:^|[^a-zA-Z])(?:h{1,2}|am/pm|a/p)(?=$|[^a-zA-Z])"
+    r"|:\s*s{1,2}(?=$|[^a-zA-Z])",
+    re.IGNORECASE,
+)
 
 
 def _col_letters_to_index(letters: str) -> int:
@@ -44,46 +58,84 @@ def _col_letters_to_index(letters: str) -> int:
     return idx - 1
 
 
+def _extract_si_text(si: ET.Element) -> str:
+    """Extract text from <si> while skipping East Asian phonetic <rPh> furigana runs."""
+    parts: list[str] = []
+    for child in si:
+        tag = local_name(child.tag)
+        if tag == "t" and child.text:
+            parts.append(child.text)
+        elif tag == "r":
+            for r_child in child:
+                if local_name(r_child.tag) == "t" and r_child.text:
+                    parts.append(r_child.text)
+    return "".join(parts)
+
+
 def _load_shared_strings(zf: zipfile.ZipFile) -> list[str]:
-    if "xl/sharedStrings.xml" not in zf.namelist():
+    member = find_zip_member(zf, "xl/sharedStrings.xml")
+    if member is None:
         return []
     try:
-        root = parse_xml_bytes(read_zip_member(zf, "xl/sharedStrings.xml"))
+        root = parse_xml_bytes(read_zip_member(zf, member))
     except ParseError:
         return []
-    values: list[str] = []
-    for si in root.findall(f"{_S}si"):
-        parts = [t.text for t in si.findall(f".//{_S}t") if t.text]
-        values.append("".join(parts))
-    return values
+    return [_extract_si_text(si) for si in iter_children(root, "si")]
 
 
-def _load_date_style_indices(zf: zipfile.ZipFile) -> set[int]:
-    """Identify cellXfs style indices formatted as Excel dates."""
+def _classify_custom_numfmt(format_code: str) -> Literal["date", "time", "other"]:
+    """Classify an Excel custom number format code as 'date', 'time', or 'other' safely."""
+    no_quotes = re.sub(r'"[^"]*"', "", format_code)
+    first_section = no_quotes.split(";", 1)[0]
+    cleaned = re.sub(r"\\.", "", first_section)
+    cleaned = re.sub(r"[_*].", "", cleaned)
+    has_elapsed = bool(_ELAPSED_TIME_RE.search(cleaned))
+    # Strip bracketed colors ([Red]), locales ([$-ms-MY]), currencies ([$MYR]), and conditions ([>=0])
+    cleaned = re.sub(r"\[[^\]]*\]", "", cleaned)
+    if _DATE_TOKEN_RE.search(cleaned):
+        return "date"
+    if has_elapsed or _TIME_TOKEN_RE.search(cleaned):
+        return "time"
+    return "other"
+
+
+def _load_date_and_time_styles(zf: zipfile.ZipFile) -> tuple[set[int], set[int]]:
+    """Return (date_style_indices, time_only_style_indices) from xl/styles.xml."""
     date_styles: set[int] = set()
-    if "xl/styles.xml" not in zf.namelist():
-        return date_styles
+    time_styles: set[int] = set()
+    member = find_zip_member(zf, "xl/styles.xml")
+    if member is None:
+        return date_styles, time_styles
     try:
-        root = parse_xml_bytes(read_zip_member(zf, "xl/styles.xml", max_bytes=5_000_000))
+        root = parse_xml_bytes(read_zip_member(zf, member, max_bytes=5_000_000))
     except ParseError:
-        return date_styles
+        return date_styles, time_styles
 
     custom_date_ids: set[int] = set()
-    for nf in root.findall(f".//{_S}numFmts/{_S}numFmt"):
-        fid = nf.attrib.get("numFmtId", "")
-        code = re.sub(r'"[^"]*"', "", nf.attrib.get("formatCode", ""))
-        if fid.isdigit() and _DATE_FMT_TOKEN_RE.search(code):
-            custom_date_ids.add(int(fid))
+    custom_time_ids: set[int] = set()
+    num_fmts = find_child(root, "numFmts")
+    if num_fmts is not None:
+        for nf in iter_children(num_fmts, "numFmt"):
+            fid = attr_local(nf, "numFmtId")
+            if not fid.isdigit():
+                continue
+            kind = _classify_custom_numfmt(attr_local(nf, "formatCode"))
+            if kind == "date":
+                custom_date_ids.add(int(fid))
+            elif kind == "time":
+                custom_time_ids.add(int(fid))
 
-    cell_xfs = root.find(f"{_S}cellXfs")
+    cell_xfs = find_child(root, "cellXfs")
     if cell_xfs is not None:
-        for idx, xf in enumerate(cell_xfs.findall(f"{_S}xf")):
-            raw_id = xf.attrib.get("numFmtId", "")
+        for idx, xf in enumerate(iter_children(cell_xfs, "xf")):
+            raw_id = attr_local(xf, "numFmtId")
             if raw_id.isdigit():
                 num_id = int(raw_id)
                 if num_id in _BUILTIN_DATE_NUMFMTS or num_id in custom_date_ids:
                     date_styles.add(idx)
-    return date_styles
+                elif num_id in _BUILTIN_TIME_NUMFMTS or num_id in custom_time_ids:
+                    time_styles.add(idx)
+    return date_styles, time_styles
 
 
 def _format_excel_serial_date(raw_value: str, *, date_1904: bool) -> str:
@@ -100,20 +152,42 @@ def _format_excel_serial_date(raw_value: str, *, date_1904: bool) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
+def _format_excel_serial_time(raw_value: str) -> str:
+    try:
+        serial = float(raw_value)
+    except ValueError:
+        return raw_value
+    if serial < 0 or serial > 10_000:
+        return raw_value
+    total_seconds = int(round(serial * 86_400))
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if seconds == 0:
+        return f"{hours:02d}:{minutes:02d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
 def _extract_cell_value(
     cell: ET.Element,
     shared_strings: list[str],
     date_styles: set[int],
+    time_styles: set[int],
     *,
     date_1904: bool,
 ) -> str:
-    cell_type = cell.attrib.get("t", "")
+    cell_type = attr_local(cell, "t")
     if cell_type == "inlineStr":
-        parts = [t.text for t in cell.findall(f".//{_S}t") if t.text]
+        is_el = find_child(cell, "is")
+        if is_el is not None:
+            return _extract_si_text(is_el).strip()
+        parts = [el.text for el in cell.iter() if local_name(el.tag) == "t" and el.text]
         return "".join(parts).strip()
 
-    val_el = cell.find(f"{_S}v")
-    if val_el is None or val_el.text is None:
+    val_el = find_child(cell, "v")
+    if val_el is None or val_el.text is None or not val_el.text.strip():
+        formula_el = find_child(cell, "f")
+        if formula_el is not None and formula_el.text and formula_el.text.strip():
+            return f"={formula_el.text.strip()}"
         return ""
     raw = val_el.text.strip()
 
@@ -125,33 +199,43 @@ def _extract_cell_value(
         return raw
     if cell_type == "b":
         return "TRUE" if raw == "1" else "FALSE"
-    if cell_type in {"str", "e"}:
+    if cell_type in {"str", "e", "d"}:
         return raw
 
-    style_raw = cell.attrib.get("s", "")
-    if style_raw.isdigit() and int(style_raw) in date_styles:
-        return _format_excel_serial_date(raw, date_1904=date_1904)
+    style_raw = attr_local(cell, "s")
+    if style_raw.isdigit():
+        style_idx = int(style_raw)
+        if style_idx in date_styles:
+            return _format_excel_serial_date(raw, date_1904=date_1904)
+        if style_idx in time_styles:
+            return _format_excel_serial_time(raw)
     return raw
 
 
 def _discover_sheets(zf: zipfile.ZipFile) -> tuple[list[tuple[str, str]], bool]:
     """Return ([(sheet_name, zip_path), ...], uses_1904_date_epoch)."""
-    names = set(zf.namelist())
-    if "xl/workbook.xml" not in names:
+    wb_member = find_zip_member(zf, "xl/workbook.xml")
+    if wb_member is None:
         raise ParseError("XLSX archive is missing 'xl/workbook.xml'.")
-    wb = parse_xml_bytes(read_zip_member(zf, "xl/workbook.xml"))
-    wb_pr = wb.find(f"{_S}workbookPr")
-    date_1904 = bool(wb_pr is not None and wb_pr.attrib.get("date1904") in {"1", "true", "True"})
+    wb = parse_xml_bytes(read_zip_member(zf, wb_member))
+    wb_pr = find_child(wb, "workbookPr")
+    date_1904 = bool(wb_pr is not None and attr_local(wb_pr, "date1904") in {"1", "true", "True"})
     rels = parse_relationships(zf, "xl/_rels/workbook.xml.rels")
 
     sheets: list[tuple[str, str]] = []
-    for sheet in wb.findall(f".//{_S}sheets/{_S}sheet"):
-        name = sheet.attrib.get("name", "Sheet").strip() or "Sheet"
-        rid = sheet.attrib.get(f"{_R}id", "")
+    sheets_el = find_child(wb, "sheets")
+    sheet_nodes = iter_children(sheets_el, "sheet") if sheets_el is not None else []
+    for sheet in sheet_nodes:
+        name = attr_local(sheet, "name").strip() or "Sheet"
+        rid = ""
+        for key, val in sheet.attrib.items():
+            if local_name(key) == "id" and ("relationships" in key or not rid):
+                rid = val
         if rid in rels:
             target = resolve_ooxml_target("xl", rels[rid][1])
-            if target in names:
-                sheets.append((name, target))
+            actual = find_zip_member(zf, target)
+            if actual is not None:
+                sheets.append((name, actual))
     if not sheets:
         raise ParseError("XLSX workbook contains no readable worksheets.")
     return sheets, date_1904
@@ -178,7 +262,7 @@ class XlsxDocumentParser:
         with safe_open_zip(payload.content_bytes) as zf:
             meta_title, author, created_at = extract_ooxml_core_metadata(zf)
             shared_strings = _load_shared_strings(zf)
-            date_styles = _load_date_style_indices(zf)
+            date_styles, time_styles = _load_date_and_time_styles(zf)
             sheets, date_1904 = _discover_sheets(zf)
 
             sheet_sections: list[str] = []
@@ -186,7 +270,8 @@ class XlsxDocumentParser:
             for idx, (sheet_name, sheet_path) in enumerate(sheets, start=1):
                 sheet_names.append(sheet_name)
                 sheet_root = parse_xml_bytes(read_zip_member(zf, sheet_path))
-                raw_rows = sheet_root.findall(f".//{_S}sheetData/{_S}row")
+                sheet_data = find_child(sheet_root, "sheetData")
+                raw_rows = iter_children(sheet_data, "row") if sheet_data is not None else []
 
                 parsed_rows: list[list[str]] = []
                 total_non_empty = 0
@@ -195,12 +280,18 @@ class XlsxDocumentParser:
                 for row_el in raw_rows:
                     row_map: dict[int, str] = {}
                     fallback_col = 0
-                    for cell in row_el.findall(f"{_S}c"):
-                        ref = cell.attrib.get("r", "")
+                    for cell in iter_children(row_el, "c"):
+                        ref = attr_local(cell, "r")
                         col_match = _CELL_COL_RE.match(ref)
                         col_idx = _col_letters_to_index(col_match.group(1)) if col_match else fallback_col
                         fallback_col = col_idx + 1
-                        val = _extract_cell_value(cell, shared_strings, date_styles, date_1904=date_1904)
+                        val = _extract_cell_value(
+                            cell,
+                            shared_strings,
+                            date_styles,
+                            time_styles,
+                            date_1904=date_1904,
+                        )
                         if val:
                             if col_idx >= self._max_cols:
                                 cols_truncated = True

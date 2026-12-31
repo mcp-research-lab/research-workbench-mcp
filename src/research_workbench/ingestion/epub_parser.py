@@ -26,6 +26,8 @@ def _infer_filetype(content_type: str, url: str) -> str:
         if lower_url.endswith(ext):
             return ext.lstrip(".")
     ctype = content_type.lower()
+    if "fictionbook" in ctype or "fb2" in ctype:
+        return "fb2"
     if "epub" in ctype:
         return "epub"
     if "xps" in ctype:
@@ -46,6 +48,8 @@ class EpubDocumentParser:
         return (
             "application/epub+zip" in ctype
             or "application/vnd.ms-xpsdocument" in ctype
+            or "application/x-fictionbook" in ctype
+            or "fictionbook" in ctype
             or lower_url.endswith(_SUPPORTED_EXTS)
         )
 

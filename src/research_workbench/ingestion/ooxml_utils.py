@@ -16,7 +16,82 @@ DEFAULT_MAX_ZIP_ENTRIES = 4000
 
 _DC_NS = "http://purl.org/dc/elements/1.1/"
 _DCTERMS_NS = "http://purl.org/dc/terms/"
-_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def local_name(tag: str) -> str:
+    """Return the XML local name without Clark-notation {namespace} prefix."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def attr_local(elem: ET.Element, name: str) -> str:
+    """Read an XML attribute by local name (supports transitional, strict, and unprefixed attrs)."""
+    if name in elem.attrib:
+        return elem.attrib[name]
+    for key, val in elem.attrib.items():
+        if local_name(key) == name:
+            return val
+    return ""
+
+
+def find_child(elem: ET.Element, name: str) -> ET.Element | None:
+    """Return the first direct child whose XML local name matches `name`."""
+    for child in elem:
+        if local_name(child.tag) == name:
+            return child
+    return None
+
+
+def iter_children(elem: ET.Element, name: str) -> list[ET.Element]:
+    """Return all direct children whose XML local name matches `name`."""
+    return [child for child in elem if local_name(child.tag) == name]
+
+
+def find_zip_member(zf: zipfile.ZipFile, member_name: str) -> str | None:
+    """Locate a ZIP member path with case-insensitive fallback for non-standard OOXML generators."""
+    normalized = member_name.lstrip("/")
+    names = zf.namelist()
+    if normalized in names:
+        return normalized
+    lower_target = normalized.lower()
+    for name in names:
+        if name.lower() == lower_target:
+            return name
+    return None
+
+
+def _has_text(elem: ET.Element) -> bool:
+    return any(chunk.strip() for chunk in elem.itertext())
+
+
+def prune_alternate_content(root: ET.Element) -> ET.Element:
+    """Resolve <mc:AlternateContent> in-place so Choice + Fallback never duplicate text/shapes."""
+    idx = 0
+    while idx < len(root):
+        child = root[idx]
+        prune_alternate_content(child)
+        if local_name(child.tag) == "AlternateContent":
+            choices = iter_children(child, "Choice")
+            fallback = find_child(child, "Fallback")
+            chosen: ET.Element | None = None
+            for choice in choices:
+                if _has_text(choice):
+                    chosen = choice
+                    break
+            if chosen is None:
+                if fallback is not None and _has_text(fallback):
+                    chosen = fallback
+                elif choices:
+                    chosen = choices[0]
+                else:
+                    chosen = fallback
+            replacement = list(chosen) if chosen is not None else []
+            root.remove(child)
+            for offset, node in enumerate(replacement):
+                root.insert(idx + offset, node)
+            idx += len(replacement)
+        else:
+            idx += 1
+    return root
 
 
 def safe_open_zip(
@@ -90,23 +165,26 @@ def extract_ooxml_core_metadata(
     zf: zipfile.ZipFile,
 ) -> tuple[str | None, str | None, str | None]:
     """Extract (title, author, created_at) from docProps/core.xml if present."""
-    if "docProps/core.xml" not in zf.namelist():
+    member = find_zip_member(zf, "docProps/core.xml")
+    if member is None:
         return None, None, None
     try:
-        root = parse_xml_bytes(read_zip_member(zf, "docProps/core.xml", max_bytes=1_000_000))
+        root = parse_xml_bytes(read_zip_member(zf, member, max_bytes=1_000_000))
     except ParseError:
         return None, None, None
 
-    def _text(tag: str) -> str | None:
+    def _text(tag: str, local: str) -> str | None:
         elem = root.find(tag)
+        if elem is None:
+            elem = find_child(root, local)
         if elem is not None and elem.text and elem.text.strip():
             return elem.text.strip()
         return None
 
     return (
-        _text(f"{{{_DC_NS}}}title"),
-        _text(f"{{{_DC_NS}}}creator"),
-        _text(f"{{{_DCTERMS_NS}}}created"),
+        _text(f"{{{_DC_NS}}}title", "title"),
+        _text(f"{{{_DC_NS}}}creator", "creator"),
+        _text(f"{{{_DCTERMS_NS}}}created", "created"),
     )
 
 
@@ -115,16 +193,18 @@ def parse_relationships(
     rels_path: str,
 ) -> dict[str, tuple[str, str]]:
     """Parse an OOXML .rels file into {rId: (type_uri, target_path)}."""
-    normalized = rels_path.lstrip("/")
-    if normalized not in zf.namelist():
+    member = find_zip_member(zf, rels_path)
+    if member is None:
         return {}
     try:
-        root = parse_xml_bytes(read_zip_member(zf, normalized, max_bytes=2_000_000))
+        root = parse_xml_bytes(read_zip_member(zf, member, max_bytes=2_000_000))
     except ParseError:
         return {}
 
     rels: dict[str, tuple[str, str]] = {}
-    for rel in root.findall(f"{{{_REL_NS}}}Relationship"):
+    for rel in root:
+        if local_name(rel.tag) != "Relationship":
+            continue
         rid = rel.attrib.get("Id", "").strip()
         rel_type = rel.attrib.get("Type", "").strip()
         target = rel.attrib.get("Target", "").strip()

@@ -106,8 +106,20 @@ class LocalFileReader(Protocol):
         glob_pattern: str = "**/*",
         recursive: bool = True,
         extensions: list[str] | None = None,
+        supported_only: bool = False,
         limit: int = 100,
     ) -> tuple[list[LocalDocumentInfo], list[str]]: ...
+
+    def scan_documents(
+        self,
+        directory: str = "",
+        *,
+        glob_pattern: str = "**/*",
+        recursive: bool = True,
+        extensions: list[str] | None = None,
+        supported_only: bool = False,
+        limit: int = 100,
+    ) -> tuple[list[LocalDocumentInfo], list[str], int, bool]: ...
 
 
 @runtime_checkable

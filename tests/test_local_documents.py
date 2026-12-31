@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -28,12 +31,17 @@ from research_workbench.ingestion import (
     EpubDocumentParser,
     IngestionPipeline,
     PdfDocumentParser,
+    PlainTextDocumentParser,
     PptxDocumentParser,
+    RapidOcrEngine,
     SafeHttpFetcher,
     SandboxedLocalFileReader,
     XlsxDocumentParser,
     chunk_document,
+    extract_markdown_outline,
 )
+from research_workbench.ingestion.epub_parser import _infer_filetype
+from research_workbench.ingestion.local_formats import matches_glob
 from research_workbench.ingestion.ooxml_utils import read_zip_member, safe_open_zip
 from research_workbench.ingestion.pymupdf_loader import load_pymupdf
 
@@ -613,3 +621,426 @@ async def test_remote_fetch_also_parses_office_and_csv_urls() -> None:
         assert doc.source_type == SourceType.DOCX
         assert doc.title == "Q4 Research Architecture Report"
         assert "Apple M3 ONNX" in doc.markdown
+
+
+def test_settings_env_sample_and_blank_onnx_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blank RW_ONNX_THREADS (from docker-compose.yml & docs/env.sample) must not crash Settings."""
+    monkeypatch.setenv("RW_ONNX_THREADS", "")
+    cfg_blank = Settings()
+    assert cfg_blank.onnx_threads is None
+
+    monkeypatch.setenv("RW_ONNX_THREADS", "   ")
+    assert Settings().onnx_threads is None
+
+    monkeypatch.setenv("RW_ONNX_THREADS", "6")
+    assert Settings().onnx_threads == 6
+
+    monkeypatch.delenv("RW_ONNX_THREADS", raising=False)
+    env_sample = Path(__file__).resolve().parents[1] / "docs" / "env.sample"
+    cfg_sample = Settings(_env_file=env_sample)  # type: ignore[call-arg]
+    assert cfg_sample.onnx_threads is None
+    assert cfg_sample.parsed_onnx_providers is None
+
+
+def test_fenced_code_blocks_do_not_corrupt_outline_or_chunks() -> None:
+    py_code = (
+        "# Module header comment\n"
+        'DOC = """Example:\n```text\nhello\n```\n"""\n'
+        "def connect():\n"
+        "    # Retry logic comment\n"
+        "    return 42\n"
+    )
+    code_doc = PlainTextDocumentParser().parse(
+        FetchedPayload(
+            url="file:///src/connect.py",
+            final_url="file:///src/connect.py",
+            status_code=200,
+            content_type="text/plain",
+            content_bytes=py_code.encode("utf-8"),
+            fetched_via="local_file",
+        )
+    )
+    assert code_doc.source_type == SourceType.CODE
+    assert "````python" in code_doc.markdown
+    assert [(o.level, o.heading) for o in code_doc.outline] == [(1, "connect.py")]
+
+    code_chunks = chunk_document(code_doc, source_id="src_py", session_id="ses_1")
+    assert len(code_chunks) == 1
+    assert code_chunks[0].section_path == "connect.py"
+
+    md_text = (
+        "# Guide\n\n"
+        "```bash\n"
+        "# Not a heading\n"
+        "<!-- PAGE 99 -->\n"
+        "echo hi\n"
+        "```\n\n"
+        "~~~python\n"
+        "# Also not a heading\n"
+        "~~~\n\n"
+        "## Real Section\n\n"
+        "Body text.\n"
+    )
+    outline = extract_markdown_outline(md_text)
+    assert [(o.level, o.heading) for o in outline] == [(1, "Guide"), (2, "Real Section")]
+
+    md_doc = PlainTextDocumentParser().parse(
+        FetchedPayload(
+            url="file:///docs/guide.md",
+            final_url="file:///docs/guide.md",
+            status_code=200,
+            content_type="text/markdown",
+            content_bytes=md_text.encode("utf-8"),
+            fetched_via="local_file",
+        )
+    )
+    md_chunks = chunk_document(md_doc, source_id="src_md", session_id="ses_1")
+    assert all("Not a heading" not in c.section_path for c in md_chunks)
+    assert all(c.page_start is None for c in md_chunks)
+    assert any(c.section_path == "Guide > Real Section" for c in md_chunks)
+
+
+def test_ooxml_real_world_and_strict_namespace_fidelity() -> None:
+    # 1. DOCX: SDT cover page, basedOn heading inheritance, AlternateContent, track changes,
+    #    merged gridSpan table, nested table, endnotes
+    docx_complex = _make_zip_bytes(
+        {
+            "word/styles.xml": (
+                '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:style w:type="paragraph" w:styleId="Heading1"><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+                '<w:style w:type="paragraph" w:styleId="CustomSection"><w:basedOn w:val="Heading1"/></w:style>'
+                "</w:styles>"
+            ),
+            "word/document.xml": (
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+                'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+                "<w:body>"
+                "<w:sdt><w:sdtContent>"
+                '<w:p><w:pPr><w:pStyle w:val="CustomSection"/></w:pPr>'
+                "<w:r><w:t>Cover Title Inside SDT</w:t></w:r></w:p>"
+                "</w:sdtContent></w:sdt>"
+                "<w:p>"
+                "<mc:AlternateContent>"
+                '<mc:Choice Requires="wps"><w:r><w:t>EquationAlpha</w:t></w:r></mc:Choice>'
+                "<mc:Fallback><w:r><w:t>EquationAlpha</w:t></w:r></mc:Fallback>"
+                "</mc:AlternateContent>"
+                "<mc:AlternateContent>"
+                '<mc:Choice Requires="wps"><w:drawing/></mc:Choice>'
+                "<mc:Fallback><w:r><w:t> FallbackOnlyText</w:t></w:r></mc:Fallback>"
+                "</mc:AlternateContent>"
+                "<w:moveFrom><w:r><w:t>DELETED_MOVED</w:t></w:r></w:moveFrom>"
+                "<w:moveTo><w:r><w:t> KEPT_MOVED</w:t></w:r></w:moveTo>"
+                "</w:p>"
+                "<w:tbl>"
+                '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>'
+                "<w:p><w:r><w:t>MergedHeader</w:t></w:r></w:p></w:tc>"
+                "<w:tc><w:p><w:r><w:t>Col3</w:t></w:r></w:p></w:tc></w:tr>"
+                "<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>"
+                "<w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>NestedCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc>"
+                "<w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc></w:tr>"
+                "</w:tbl>"
+                "</w:body></w:document>"
+            ),
+            "word/endnotes.xml": (
+                '<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:endnote w:id="1"><w:p><w:r><w:t>Endnote citation detail.</w:t></w:r></w:p></w:endnote>'
+                "</w:endnotes>"
+            ),
+        }
+    )
+    docx_parsed = DocxDocumentParser().parse(
+        FetchedPayload(
+            url="file:///docs/complex.docx",
+            final_url="file:///docs/complex.docx",
+            status_code=200,
+            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            content_bytes=docx_complex,
+        )
+    )
+    assert "# Cover Title Inside SDT" in docx_parsed.markdown
+    assert docx_parsed.markdown.count("EquationAlpha") == 1
+    assert "FallbackOnlyText" in docx_parsed.markdown
+    assert "DELETED_MOVED" not in docx_parsed.markdown
+    assert "KEPT_MOVED" in docx_parsed.markdown
+    assert "| MergedHeader |  | Col3 |" in docx_parsed.markdown
+    assert "NestedCell" in docx_parsed.markdown
+    assert "Endnote citation detail." in docx_parsed.markdown
+    assert docx_parsed.metadata["endnote_count"] == 1
+
+    # Strict OOXML DOCX namespace
+    strict_docx = _make_zip_bytes(
+        {
+            "word/document.xml": (
+                '<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">'
+                "<w:body><w:p><w:r><w:t>Strict Word OOXML OK</w:t></w:r></w:p></w:body></w:document>"
+            )
+        }
+    )
+    strict_doc = DocxDocumentParser().parse(
+        FetchedPayload(
+            url="file:///docs/strict.docx",
+            final_url="file:///docs/strict.docx",
+            status_code=200,
+            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            content_bytes=strict_docx,
+        )
+    )
+    assert "Strict Word OOXML OK" in strict_doc.markdown
+
+    # 2. PPTX: <a:br/> spacing, AlternateContent dedup, Strict OOXML
+    strict_pptx = _make_zip_bytes(
+        {
+            "ppt/presentation.xml": (
+                '<p:presentation xmlns:p="http://purl.oclc.org/ooxml/presentationml/main" '
+                'xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships">'
+                '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>'
+            ),
+            "ppt/_rels/presentation.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/slide" Target="slides/slide1.xml"/>'
+                "</Relationships>"
+            ),
+            "ppt/slides/slide1.xml": (
+                '<p:sld xmlns:p="http://purl.oclc.org/ooxml/presentationml/main" '
+                'xmlns:a="http://purl.oclc.org/ooxml/drawingml/main" '
+                'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+                "<p:cSld><p:spTree>"
+                '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+                "<p:txBody><a:p><a:r><a:t>Hello</a:t></a:r><a:br/><a:r><a:t>World</a:t></a:r></a:p></p:txBody></p:sp>"
+                "<mc:AlternateContent>"
+                '<mc:Choice Requires="p14"><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>'
+                "<p:txBody><a:p><a:r><a:t>SinglePoint</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>"
+                "<mc:Fallback><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>"
+                "<p:txBody><a:p><a:r><a:t>SinglePoint</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback>"
+                "</mc:AlternateContent>"
+                "</p:spTree></p:cSld></p:sld>"
+            ),
+        }
+    )
+    pptx_parsed = PptxDocumentParser().parse(
+        FetchedPayload(
+            url="file:///docs/strict.pptx",
+            final_url="file:///docs/strict.pptx",
+            status_code=200,
+            content_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            content_bytes=strict_pptx,
+        )
+    )
+    assert "## Slide 1: Hello World" in pptx_parsed.markdown
+    assert pptx_parsed.markdown.count("SinglePoint") == 1
+
+    # 3. XLSX: currency/locale formats stay numeric, time-only formats properly,
+    #    rPh phonetic runs skipped, uncached formula preserved, Strict OOXML supported
+    strict_xlsx = _make_zip_bytes(
+        {
+            "xl/sharedStrings.xml": (
+                '<sst xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main">'
+                '<si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si>'
+                "</sst>"
+            ),
+            "xl/styles.xml": (
+                '<styleSheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main">'
+                '<numFmts count="4">'
+                '<numFmt numFmtId="164" formatCode="[$-ms-MY]#,##0.00"/>'
+                '<numFmt numFmtId="165" formatCode="[$MYR]#,##0.00"/>'
+                '<numFmt numFmtId="166" formatCode="0.00\\ ms"/>'
+                '<numFmt numFmtId="167" formatCode="[h]:mm"/>'
+                "</numFmts>"
+                '<cellXfs count="6">'
+                '<xf numFmtId="0"/>'
+                '<xf numFmtId="164"/>'
+                '<xf numFmtId="165"/>'
+                '<xf numFmtId="166"/>'
+                '<xf numFmtId="20"/>'
+                '<xf numFmtId="167"/>'
+                "</cellXfs></styleSheet>"
+            ),
+            "xl/workbook.xml": (
+                '<workbook xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main" '
+                'xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships">'
+                '<sheets><sheet name="Finance" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+            "xl/_rels/workbook.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                "</Relationships>"
+            ),
+            "xl/worksheets/sheet1.xml": (
+                '<worksheet xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main">'
+                "<sheetData>"
+                '<row r="1">'
+                '<c r="A1" t="s"><v>0</v></c>'
+                '<c r="B1" s="1"><v>1000</v></c>'
+                '<c r="C1" s="2"><v>2500</v></c>'
+                '<c r="D1" s="3"><v>42.5</v></c>'
+                '<c r="E1" s="4"><v>0.5</v></c>'
+                '<c r="F1" s="5"><v>1.5</v></c>'
+                '<c r="G1"><f>SUM(B1:C1)</f></c>'
+                "</row></sheetData></worksheet>"
+            ),
+        }
+    )
+    xlsx_parsed = XlsxDocumentParser().parse(
+        FetchedPayload(
+            url="file:///docs/finance.xlsx",
+            final_url="file:///docs/finance.xlsx",
+            status_code=200,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            content_bytes=strict_xlsx,
+        )
+    )
+    assert "| 東京 | 1000 | 2500 | 42.5 | 12:00 | 36:00 | =SUM(B1:C1) |" in xlsx_parsed.markdown
+    assert "トウキョウ" not in xlsx_parsed.markdown
+    assert "1899-12-30" not in xlsx_parsed.markdown
+
+
+def test_fb2_mime_detection_and_ocr_resilience() -> None:
+    ep = EpubDocumentParser()
+    assert ep.can_parse("application/x-fictionbook+xml", "https://example.org/download?id=9") is True
+    assert _infer_filetype("application/x-fictionbook+xml", "https://example.org/download?id=9") == "fb2"
+
+    # RapidOcrEngine survives a single bad page without poisoning subsequent pages
+    class FlakyEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, data: bytes) -> tuple[list[tuple[object, str, float]], float]:
+            self.calls += 1
+            if self.calls == 1:
+                raise ValueError("corrupt page png")
+            return [([[0, 0]], "Recovered page 2", 0.99)], 0.1
+
+    ocr = RapidOcrEngine(enabled=True)
+    ocr._engine = FlakyEngine()
+    ocr.is_installed = lambda: True  # type: ignore[method-assign]
+    assert ocr.extract_text(b"bad") == ""
+    assert ocr.is_available() is True
+    assert ocr.extract_text(b"good") == "Recovered page 2"
+
+    # PdfDocumentParser warns when scanned pages exceed max_ocr_pages cap
+    class StubOcr:
+        @property
+        def backend_name(self) -> str:
+            return "stub_ocr"
+
+        def is_available(self) -> bool:
+            return True
+
+        def extract_text(self, image_bytes: bytes) -> str:
+            return "OCR text for page"
+
+    pymupdf = load_pymupdf()
+    doc = pymupdf.open()
+    for _ in range(3):
+        doc.new_page()
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    parsed = PdfDocumentParser(ocr_engine=StubOcr(), max_ocr_pages=1).parse(
+        FetchedPayload(
+            url="file:///docs/long_scan.pdf",
+            final_url="file:///docs/long_scan.pdf",
+            status_code=200,
+            content_type="application/pdf",
+            content_bytes=pdf_bytes,
+        )
+    )
+    assert parsed.metadata["ocr_pages"] == [1]
+    assert any("OCR capped at 1" in w and "2 additional" in w for w in parsed.warnings)
+
+
+async def test_sandbox_hardening_globs_junctions_and_many_unsupported_files(
+    container_factory: Any,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "sandbox_root"
+    root.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "leak.txt").write_text("outside secret", encoding="utf-8")
+
+    # Relative path traversal MUST NOT leak existence outside roots
+    reader = SandboxedLocalFileReader([root], allow_unrestricted=False)
+    with pytest.raises(LocalAccessDeniedError):
+        reader.read_file("../outside_dir/leak.txt")
+    with pytest.raises(LocalAccessDeniedError):
+        reader.read_file("../outside_dir/nonexistent_probe.txt")
+
+    # Block direct reads inside .git/ and *.env files
+    git_dir = root / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+    (root / "prod.env").write_text("TOKEN=xyz\n", encoding="utf-8")
+    with pytest.raises(LocalAccessDeniedError):
+        reader.read_file(".git/config")
+    with pytest.raises(LocalAccessDeniedError):
+        reader.read_file("prod.env")
+
+    # Middle globstar ** matches 0 or more intermediate directories, and * does not cross /
+    assert matches_glob("reports/q1.pdf", "q1.pdf", "reports/**/*.pdf") is True
+    assert matches_glob("reports/2026/q1.pdf", "q1.pdf", "reports/**/*.pdf") is True
+    assert matches_glob("reports/2026/q1.pdf", "q1.pdf", "reports/*.pdf") is False
+
+    # Symlink / NTFS directory junction escaping sandbox MUST NOT be descended into
+    escape_link = root / "escape_link"
+    created_link = False
+    if sys.platform == "win32":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(escape_link), str(outside_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        created_link = proc.returncode == 0
+    else:
+        os.symlink(outside_dir, escape_link)
+        created_link = True
+
+    try:
+        if created_link:
+            docs, warnings = reader.list_documents()
+            assert not any("leak.txt" in d.relative_path for d in docs)
+            assert any("escape_link" in w for w in warnings)
+            assert not any("leak.txt" in w for w in warnings)
+            with pytest.raises(LocalAccessDeniedError):
+                reader.read_file("escape_link/leak.txt")
+    finally:
+        if created_link:
+            if sys.platform == "win32":
+                subprocess.run(["cmd", "/c", "rmdir", str(escape_link)], capture_output=True, check=False)
+            else:
+                escape_link.unlink(missing_ok=True)
+
+    # POSIX symlink pointing to sensitive file inside root must be excluded by list_documents
+    if sys.platform != "win32":
+        sens_link = root / "innocent.txt"
+        os.symlink(root / "prod.env", sens_link)
+        try:
+            docs_after, _ = reader.list_documents()
+            assert not any(d.relative_path == "innocent.txt" for d in docs_after)
+        finally:
+            sens_link.unlink(missing_ok=True)
+
+    # ingest_directory MUST NOT silently drop supported files behind >200 unsupported binaries
+    figs = root / "aaa_figures"
+    reports = root / "zzz_reports"
+    figs.mkdir()
+    reports.mkdir()
+    for i in range(260):
+        (figs / f"img_{i:03d}.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00")
+    for i in range(5):
+        (reports / f"rep_{i}.md").write_text(f"# Report {i}\n\nUnique marker report_{i}.", encoding="utf-8")
+
+    container = container_factory(local_roots=json.dumps([str(root)]))
+    ses = container.services.sessions.create_session("Many Binaries Test")
+    res = await container.services.local_docs.ingest_directory(ses.session_id, str(root), max_files=50)
+    assert len(res.items) == 5
+    assert all(i.ok for i in res.items)
+    assert res.skipped_unsupported == 260
+    assert res.truncated is False
+
+    # And when supported files themselves exceed max_files, truncated MUST be True
+    res_capped = await container.services.local_docs.ingest_directory(ses.session_id, str(root), max_files=3)
+    assert len(res_capped.items) == 3
+    assert res_capped.truncated is True
+    assert any("capped at 3" in w for w in res_capped.warnings)

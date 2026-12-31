@@ -22,7 +22,8 @@ from research_workbench.domain import (
 )
 from research_workbench.ingestion.encoding import decode_payload_bytes
 
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _TRAFILATURA_LOCK = threading.Lock()
 _TRAFILATURA_MOD: Any | None = None
 
@@ -47,7 +48,7 @@ def _load_trafilatura() -> Any:
 
 
 def extract_markdown_outline(markdown: str) -> list[DocumentOutlineItem]:
-    """Extract Markdown ATX headings with character offsets and optional preceding page numbers."""
+    """Extract Markdown ATX headings (skipping fenced code blocks) with offsets and page numbers."""
     items: list[DocumentOutlineItem] = []
     page_marker_re = re.compile(r"<!--\s*PAGE\s+(\d+)\s*-->")
     page_positions = [(m.start(), int(m.group(1))) for m in page_marker_re.finditer(markdown)]
@@ -61,18 +62,49 @@ def extract_markdown_outline(markdown: str) -> list[DocumentOutlineItem]:
                 break
         return current
 
-    for match in _HEADING_RE.finditer(markdown):
-        level = len(match.group(1))
-        heading = match.group(2).strip()
-        if heading:
-            items.append(
-                DocumentOutlineItem(
-                    level=level,
-                    heading=heading,
-                    page=page_for_offset(match.start()),
-                    char_offset=match.start(),
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+    for raw_line in markdown.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        if fence_char:
+            stripped_fence = line.lstrip(" ")
+            indent = len(line) - len(stripped_fence)
+            trimmed = stripped_fence.rstrip(" \t")
+            if (
+                indent <= 3
+                and len(trimmed) >= fence_len
+                and set(trimmed) == {fence_char}
+            ):
+                fence_char = ""
+                fence_len = 0
+            offset += len(raw_line)
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            info = fence_match.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                offset += len(raw_line)
+                continue
+
+        match = _HEADING_RE.match(line)
+        if match:
+            level = len(match.group(1))
+            heading = match.group(2).strip()
+            if heading:
+                items.append(
+                    DocumentOutlineItem(
+                        level=level,
+                        heading=heading,
+                        page=page_for_offset(offset),
+                        char_offset=offset,
+                    )
                 )
-            )
+        offset += len(raw_line)
     return items
 
 

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,21 +22,29 @@ from research_workbench.ingestion.local_formats import (
     SUPPORTED_LOCAL_EXTENSIONS,
     classify_local_extension,
     is_ignored_or_sensitive_file,
+    is_inside_sensitive_dir,
+    matches_glob,
 )
 
 
 def _matches_glob(rel_posix: str, filename: str, pattern: str) -> bool:
-    if pattern in {"", "*", "**", "**/*"}:
+    return matches_glob(rel_posix, filename, pattern)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Detect POSIX symlinks and Windows symlinks / NTFS directory junctions (Python 3.11+)."""
+    if path.is_symlink():
         return True
-    if "/" not in pattern:
-        return fnmatch.fnmatch(filename, pattern)
-    if fnmatch.fnmatch(rel_posix, pattern):
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction) and is_junction():
         return True
-    if pattern.startswith("**/"):
-        tail = pattern[3:]
-        if fnmatch.fnmatch(rel_posix, tail) or ("/" not in tail and fnmatch.fnmatch(filename, tail)):
-            return True
-    return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(attrs & reparse_flag)
 
 
 class SandboxedLocalFileReader:
@@ -98,12 +106,23 @@ class SandboxedLocalFileReader:
                 raise NotFoundError(f"Local path not found: '{raw_path}'.")
             resolved = candidate.resolve(strict=True)
         else:
+            any_in_sandbox = False
             for root in self._roots:
                 joined = root / candidate
+                preliminary = joined.resolve(strict=False)
+                if not self._allow_unrestricted and self._matching_root(preliminary) is None:
+                    continue
+                any_in_sandbox = True
                 if joined.exists():
                     resolved = joined.resolve(strict=True)
                     break
             if resolved is None:
+                if not self._allow_unrestricted and not any_in_sandbox:
+                    roots_display = ", ".join(str(r) for r in self._roots) or "(none)"
+                    raise LocalAccessDeniedError(
+                        f"Access denied for '{raw_path}': path escapes allowed local roots [{roots_display}].",
+                        details={"requested_path": raw_path, "allowed_roots": [str(r) for r in self._roots]},
+                    )
                 if self._allow_unrestricted and candidate.exists():
                     resolved = candidate.resolve(strict=True)
                 else:
@@ -120,6 +139,12 @@ class SandboxedLocalFileReader:
                 f"local roots [{roots_display}]. Add the folder to RW_LOCAL_ROOTS (or place files "
                 f"in RW_DATA_DIR/documents, or set RW_ALLOW_UNRESTRICTED_LOCAL_FILES=true for desktop stdio).",
                 details={"requested_path": raw_path, "allowed_roots": [str(r) for r in self._roots]},
+            )
+
+        if is_inside_sensitive_dir(resolved, root=matched_root):
+            raise LocalAccessDeniedError(
+                f"Refusing to access path inside protected metadata directory: '{resolved.name}'.",
+                details={"path": str(resolved)},
             )
 
         if expect_dir:
@@ -192,31 +217,35 @@ class SandboxedLocalFileReader:
         glob_pattern: str,
         recursive: bool,
         ext_filter: set[str] | None,
+        supported_only: bool,
         limit: int,
         results: list[LocalDocumentInfo],
         warnings: list[str],
-    ) -> bool:
-        """Walk scan_dir without following symlinks outside root_anchor. Returns True if truncated."""
+    ) -> tuple[int, bool]:
+        """Walk scan_dir without following symlinks/junctions. Returns (skipped_unsupported, truncated)."""
         norm_pattern = glob_pattern.strip() or "**/*"
         if not recursive and norm_pattern.startswith("**/"):
             norm_pattern = norm_pattern[3:]
 
+        skipped_unsupported = 0
         for dirpath, dirnames, filenames in os.walk(scan_dir, followlinks=False):
             current_dir = Path(dirpath)
             kept_dirs: list[str] = []
-            for dname in sorted(dirnames):
-                if dname in IGNORED_DIR_NAMES or dname.startswith("."):
-                    continue
-                sub = current_dir / dname
-                if sub.is_symlink():
-                    try:
-                        target = sub.resolve(strict=True)
-                    except OSError:
+            if recursive:
+                for dname in sorted(dirnames):
+                    if dname in IGNORED_DIR_NAMES or dname.startswith("."):
                         continue
-                    if not self._allow_unrestricted and not target.is_relative_to(root_anchor):
-                        warnings.append(f"Skipped symlink directory escaping sandbox: {sub.name}")
+                    sub = current_dir / dname
+                    if _is_link_or_junction(sub):
+                        try:
+                            target = sub.resolve(strict=True)
+                        except OSError:
+                            continue
+                        if not self._allow_unrestricted and not target.is_relative_to(root_anchor):
+                            warnings.append(
+                                f"Skipped symlink/junction directory escaping sandbox: {sub.name}"
+                            )
                         continue
-                if recursive:
                     kept_dirs.append(dname)
             dirnames[:] = kept_dirs
 
@@ -233,6 +262,10 @@ class SandboxedLocalFileReader:
                 if not self._allow_unrestricted and not resolved_file.is_relative_to(root_anchor):
                     warnings.append(f"Skipped symlink file escaping sandbox: {fname}")
                     continue
+                if is_ignored_or_sensitive_file(resolved_file) or is_inside_sensitive_dir(
+                    resolved_file, root=root_anchor
+                ):
+                    continue
 
                 rel_posix = fpath.relative_to(scan_dir).as_posix()
                 if not _matches_glob(rel_posix, fname, norm_pattern):
@@ -242,14 +275,18 @@ class SandboxedLocalFileReader:
                 if ext_filter is not None and ext not in ext_filter:
                     continue
 
+                _mime, hint, supported = classify_local_extension(resolved_file)
+                if supported_only and not supported:
+                    skipped_unsupported += 1
+                    continue
+
                 if len(results) >= limit:
-                    return True
+                    return skipped_unsupported, True
 
                 try:
                     st = resolved_file.stat()
                 except OSError:
                     continue
-                _mime, hint, supported = classify_local_extension(resolved_file)
                 mtime_iso = datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat()
                 results.append(
                     LocalDocumentInfo(
@@ -264,17 +301,18 @@ class SandboxedLocalFileReader:
                         parser_hint=hint,
                     )
                 )
-        return False
+        return skipped_unsupported, False
 
-    def list_documents(
+    def scan_documents(
         self,
         directory: str = "",
         *,
         glob_pattern: str = "**/*",
         recursive: bool = True,
         extensions: list[str] | None = None,
+        supported_only: bool = False,
         limit: int = 100,
-    ) -> tuple[list[LocalDocumentInfo], list[str]]:
+    ) -> tuple[list[LocalDocumentInfo], list[str], int, bool]:
         capped_limit = max(1, min(limit, 500))
         ext_filter: set[str] | None = None
         if extensions:
@@ -286,17 +324,19 @@ class SandboxedLocalFileReader:
 
         results: list[LocalDocumentInfo] = []
         warnings: list[str] = []
+        skipped_unsupported = 0
         truncated = False
 
         if directory.strip():
             resolved_dir, matched_root = self.resolve_allowed_path(directory, expect_dir=True)
             anchor = matched_root or resolved_dir
-            truncated = self._scan_root(
+            skipped_unsupported, truncated = self._scan_root(
                 resolved_dir,
                 anchor,
                 glob_pattern=glob_pattern,
                 recursive=recursive,
                 ext_filter=ext_filter,
+                supported_only=supported_only,
                 limit=capped_limit,
                 results=results,
                 warnings=warnings,
@@ -305,21 +345,46 @@ class SandboxedLocalFileReader:
             for root in self._roots:
                 if not root.exists() or not root.is_dir():
                     continue
-                if self._scan_root(
+                skipped, was_truncated = self._scan_root(
                     root,
                     root,
                     glob_pattern=glob_pattern,
                     recursive=recursive,
                     ext_filter=ext_filter,
+                    supported_only=supported_only,
                     limit=capped_limit,
                     results=results,
                     warnings=warnings,
-                ):
+                )
+                skipped_unsupported += skipped
+                if was_truncated:
                     truncated = True
                     break
 
         if truncated:
-            warnings.append(f"Listing capped at {capped_limit} files; narrow directory, glob_pattern, or extensions.")
+            warnings.append(
+                f"Listing capped at {capped_limit} files; narrow directory, glob_pattern, or extensions."
+            )
+        return results, warnings, skipped_unsupported, truncated
+
+    def list_documents(
+        self,
+        directory: str = "",
+        *,
+        glob_pattern: str = "**/*",
+        recursive: bool = True,
+        extensions: list[str] | None = None,
+        supported_only: bool = False,
+        limit: int = 100,
+    ) -> tuple[list[LocalDocumentInfo], list[str]]:
+        results, warnings, _skipped, _truncated = self.scan_documents(
+            directory,
+            glob_pattern=glob_pattern,
+            recursive=recursive,
+            extensions=extensions,
+            supported_only=supported_only,
+            limit=limit,
+        )
         return results, warnings
 
     def check_health(self) -> ComponentHealth:

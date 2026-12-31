@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import uuid
 from dataclasses import dataclass, field
@@ -185,30 +184,23 @@ class LocalDocumentService:
     ) -> LocalDirectoryIngestResult:
         self._require_session(session_id)
         capped_max = max(1, min(max_files, 200))
-        discovered, warnings = await asyncio.to_thread(
-            self._reader.list_documents,
+        candidates, warnings, skipped_unsupported, truncated = await asyncio.to_thread(
+            self._reader.scan_documents,
             directory,
             glob_pattern=glob_pattern,
             recursive=recursive,
             extensions=extensions,
-            limit=capped_max + 200,
+            supported_only=(extensions is None),
+            limit=capped_max,
         )
-
-        candidates: list[LocalDocumentInfo] = []
-        skipped_unsupported = 0
-        for item in discovered:
-            if extensions is None and not item.supported:
-                skipped_unsupported += 1
-                continue
-            candidates.append(item)
-
-        truncated = len(candidates) > capped_max
         if truncated:
+            warnings = [
+                w for w in warnings if not w.startswith("Listing capped at ")
+            ]
             warnings.append(
-                f"Directory ingestion capped at {capped_max} files (found {len(candidates)} matching). "
+                f"Directory ingestion capped at {capped_max} matching file(s). "
                 "Narrow directory/glob_pattern/extensions or raise max_files (up to 200)."
             )
-            candidates = candidates[:capped_max]
 
         sem = asyncio.Semaphore(4)
 
@@ -246,8 +238,12 @@ class LocalDocumentService:
 
         items = list(await asyncio.gather(*(_ingest_one(c) for c in candidates)))
         if any(i.ok and not i.reused for i in items):
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.to_thread(self._retriever.ensure_indexed, session_id)
+            except Exception as exc:
+                warnings.append(
+                    f"Deferred semantic embedding ({type(exc).__name__}); FTS5 BM25 index is ready."
+                )
 
         return LocalDirectoryIngestResult(
             items=items,

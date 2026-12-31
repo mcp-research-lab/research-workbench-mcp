@@ -95,7 +95,8 @@ class CsvDocumentParser:
 
         title = url_filename_fallback(payload.final_url)
         header_cols = rows[0] if rows else []
-        summary = f"Tabular dataset: {total_rows} row(s), {len(header_cols)} column(s)."
+        col_count = max(len(r) for r in rows)
+        summary = f"Tabular dataset: {total_rows} row(s), {col_count} column(s)."
         table_md = format_markdown_table(rows)
         markdown = f"# {title}\n\n{summary}\n\n{table_md}".strip()
         outline = extract_markdown_outline(markdown)

@@ -8,6 +8,7 @@ from research_workbench.domain import ChunkRecord, ParsedDocument
 
 _PAGE_MARKER_RE = re.compile(r"^<!--\s*PAGE\s+(\d+)\s*-->$")
 _HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _estimate_tokens(text: str) -> int:
@@ -78,7 +79,40 @@ def chunk_document(
             segments.append((section_path, current_page, buf_start, joined))
         buf_lines = []
 
+    fence_char = ""
+    fence_len = 0
+
     for line in text.splitlines():
+        if fence_char:
+            stripped_fence = line.lstrip(" ")
+            indent = len(line) - len(stripped_fence)
+            trimmed = stripped_fence.rstrip(" \t")
+            if (
+                indent <= 3
+                and len(trimmed) >= fence_len
+                and set(trimmed) == {fence_char}
+            ):
+                fence_char = ""
+                fence_len = 0
+            if not buf_lines:
+                buf_start = cursor
+            buf_lines.append(line)
+            cursor += len(line) + 1
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            info = fence_match.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                if not buf_lines:
+                    buf_start = cursor
+                buf_lines.append(line)
+                cursor += len(line) + 1
+                continue
+
         stripped = line.strip()
         page_match = _PAGE_MARKER_RE.match(stripped)
         if page_match:

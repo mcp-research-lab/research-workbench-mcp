@@ -46,10 +46,14 @@ class RapidOcrEngine:
             return ""
         try:
             engine = self._ensure_loaded()
-            with contextlib.redirect_stdout(sys.stderr):
-                result, _ = engine(image_bytes)
         except Exception as exc:
             self._error_reason = f"{type(exc).__name__}: {exc}"
+            return ""
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                result, _ = engine(image_bytes)
+        except Exception:
+            # A single malformed/unreadable page image should not permanently disable OCR.
             return ""
         if not result:
             return ""

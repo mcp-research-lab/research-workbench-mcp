@@ -166,19 +166,28 @@ class PdfDocumentParser:
                     parser_used = "pymupdf"
 
                 ocr_pages: list[int] = []
+                ocr_skipped_cap = 0
                 if self._ocr_engine is not None and self._ocr_engine.is_available():
                     updated_pages: list[tuple[int, str]] = []
                     for page_no, page_text in pages:
-                        if len(page_text.strip()) < 20 and len(ocr_pages) < self._max_ocr_pages and 1 <= page_no <= page_count:
-                            pix = doc[page_no - 1].get_pixmap(dpi=200)
-                            ocr_text = self._ocr_engine.extract_text(pix.tobytes("png"))
-                            if ocr_text.strip():
-                                page_text = ocr_text.strip()
-                                ocr_pages.append(page_no)
+                        if len(page_text.strip()) < 20 and 1 <= page_no <= page_count:
+                            if len(ocr_pages) < self._max_ocr_pages:
+                                pix = doc[page_no - 1].get_pixmap(dpi=200)
+                                ocr_text = self._ocr_engine.extract_text(pix.tobytes("png"))
+                                if ocr_text.strip():
+                                    page_text = ocr_text.strip()
+                                    ocr_pages.append(page_no)
+                            else:
+                                ocr_skipped_cap += 1
                         updated_pages.append((page_no, page_text))
                     pages = updated_pages
                     if ocr_pages:
                         parser_used = f"{parser_used}+{self._ocr_engine.backend_name}"
+                    if ocr_skipped_cap > 0:
+                        warnings.append(
+                            f"OCR capped at {self._max_ocr_pages} scanned page(s); "
+                            f"{ocr_skipped_cap} additional low-text page(s) were not OCR'd."
+                        )
             finally:
                 doc.close()
 

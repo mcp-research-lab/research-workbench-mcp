@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import fnmatch
+import functools
 import mimetypes
+import re
 from pathlib import Path
 
 IGNORED_DIR_NAMES = frozenset(
@@ -43,7 +46,19 @@ SENSITIVE_FILE_NAMES = frozenset(
     }
 )
 
-SENSITIVE_EXTENSIONS = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"})
+SENSITIVE_DIR_NAMES = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+    }
+)
+
+SENSITIVE_EXTENSIONS = frozenset({".env", ".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"})
 LEGACY_OFFICE_EXTENSIONS = frozenset({".doc", ".xls", ".ppt"})
 KNOWN_TEXT_FILENAMES = frozenset({"readme", "license", "makefile", "dockerfile", "changelog"})
 
@@ -112,6 +127,62 @@ def is_ignored_or_sensitive_file(path: Path) -> bool:
     if name.startswith("~$") or lower.startswith(".env.") or lower in SENSITIVE_FILE_NAMES:
         return True
     return path.suffix.lower() in SENSITIVE_EXTENSIONS
+
+
+def is_inside_sensitive_dir(path: Path, *, root: Path | None = None) -> bool:
+    """Return True if path resides inside a sensitive/VCS metadata directory (.git, .ssh, etc.)."""
+    if root is not None and path.is_relative_to(root):
+        parts = path.relative_to(root).parts
+    else:
+        parts = path.parts
+    return any(part.lower() in SENSITIVE_DIR_NAMES for part in parts)
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX glob pattern with true globstar (**/) support into a regex."""
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i : i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif pattern[i] == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                body = pattern[i + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append(f"[{body}]")
+                i = end + 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out), re.DOTALL)
+
+
+def matches_glob(rel_posix: str, filename: str, pattern: str) -> bool:
+    """Match a POSIX relative path against a glob pattern supporting * and **/ globstars."""
+    pat = pattern.replace("\\", "/").strip()
+    if pat in {"", "*", "**", "**/*"}:
+        return True
+    if "/" not in pat:
+        return fnmatch.fnmatch(filename, pat)
+    return bool(_compile_glob(pat).match(rel_posix))
 
 
 def classify_local_extension(path: Path) -> tuple[str, str, bool]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
@@ -66,6 +67,14 @@ _TEXT_EXTENSIONS = (
 )
 
 
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+def _safe_fence(text: str) -> str:
+    longest = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 class PlainTextDocumentParser:
     """Parses Markdown, plain text, JSON, configs, source code, and llms.txt documents."""
 
@@ -112,7 +121,11 @@ class PlainTextDocumentParser:
             source_type = SourceType.MARKDOWN
         elif ext in _CODE_LANG_MAP:
             lang = _CODE_LANG_MAP[ext]
-            markdown = f"# {filename}\n\n```{lang}\n{raw_text}\n```" if raw_text else f"# {filename}"
+            if raw_text:
+                fence = _safe_fence(raw_text)
+                markdown = f"# {filename}\n\n{fence}{lang}\n{raw_text}\n{fence}"
+            else:
+                markdown = f"# {filename}"
             source_type = SourceType.CODE
         else:
             markdown = raw_text
