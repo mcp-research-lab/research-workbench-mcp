@@ -92,6 +92,17 @@ def test_import_and_mcp_creation_produces_zero_stdout() -> None:
     assert "DependencyWarning" not in proc.stderr
 
 
+def test_pyproject_metadata_structure_valid() -> None:
+    import tomllib
+
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project = data["project"]
+    assert isinstance(project.get("dependencies"), list) and len(project["dependencies"]) >= 8
+    urls = project.get("urls") or {}
+    assert isinstance(urls, dict)
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in urls.items())
+
+
 def test_all_registered_connectors_implement_protocol(container_factory) -> None:  # type: ignore[no-untyped-def]
     container = container_factory()
     connectors = container.registry.all_search_connectors()

@@ -12,11 +12,6 @@ license = { text = "MIT" }
 authors = [{ name = "MCP Research Lab Contributors" }]
 keywords = ["mcp", "research", "rag", "documents", "searxng", "openalex", "arxiv", "fastmcp"]
 
-[project.urls]
-Homepage = "https://github.com/mcp-research-lab/research-workbench-mcp"
-Repository = "https://github.com/mcp-research-lab/research-workbench-mcp"
-Issues = "https://github.com/mcp-research-lab/research-workbench-mcp/issues"
-
 dependencies = [
     "mcp>=1.6.0,<2.0.0",
     "pydantic>=2.9.0,<3.0.0",
@@ -30,6 +25,11 @@ dependencies = [
     "pymupdf4llm>=0.0.17,<1.0.0",
     "numpy>=1.26.0,<3.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/mcp-research-lab/research-workbench-mcp"
+Repository = "https://github.com/mcp-research-lab/research-workbench-mcp"
+Issues = "https://github.com/mcp-research-lab/research-workbench-mcp/issues"
 
 [project.optional-dependencies]
 semantic = [
