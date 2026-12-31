@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import re
 import sys
-import warnings
 from typing import Any
 
 from research_workbench.domain import (
@@ -20,16 +19,7 @@ from research_workbench.domain import (
 )
 from research_workbench.ingestion.html_parser import extract_markdown_outline
 from research_workbench.ingestion.ooxml_utils import url_filename_fallback
-
-# PyMuPDF's SWIG C-extension emits a DeprecationWarning during PyInit__mupdf on Python 3.11/3.12
-# (especially macOS ARM64), which causes SIGSEGV inside SWIG init if `-W error` converts it to an exception.
-with warnings.catch_warnings(), contextlib.redirect_stdout(sys.stderr):
-    warnings.filterwarnings(
-        "ignore",
-        message=r"builtin type (?:SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
-        category=DeprecationWarning,
-    )
-    import pymupdf
+from research_workbench.ingestion.pymupdf_loader import PYMUPDF_LOCK, load_pymupdf
 
 _PAGE_MARKER_STRIP_RE = re.compile(r"<!--\s*PAGE\s+\d+\s*-->")
 _GENERIC_HEADINGS = frozenset(
@@ -51,7 +41,7 @@ def _is_generic_heading(text: str) -> bool:
     return not cleaned or cleaned in _GENERIC_HEADINGS
 
 
-def _extract_first_page_title(doc: pymupdf.Document) -> str:
+def _extract_first_page_title(doc: Any) -> str:
     """Heuristically extract the largest-font title from the upper half of Page 1."""
     if len(doc) == 0:
         return ""
@@ -94,7 +84,7 @@ def _extract_first_page_title(doc: pymupdf.Document) -> str:
     return joined[:220] if len(joined) >= 4 else ""
 
 
-def _extract_with_pymupdf4llm(doc: pymupdf.Document) -> list[tuple[int, str]]:
+def _extract_with_pymupdf4llm(doc: Any) -> list[tuple[int, str]]:
     """Run pymupdf4llm per-page Markdown extraction while keeping stdout clean for MCP stdio."""
     with contextlib.redirect_stdout(sys.stderr):
         import pymupdf4llm
@@ -117,7 +107,7 @@ def _extract_with_pymupdf4llm(doc: pymupdf.Document) -> list[tuple[int, str]]:
     return pages
 
 
-def _extract_with_fitz_plain(doc: pymupdf.Document) -> list[tuple[int, str]]:
+def _extract_with_fitz_plain(doc: Any) -> list[tuple[int, str]]:
     pages: list[tuple[int, str]] = []
     for idx in range(len(doc)):
         page = doc[idx]
@@ -151,44 +141,46 @@ class PdfDocumentParser:
             raise ParseError("PDF payload is empty.")
 
         warnings = list(payload.warnings)
-        try:
-            doc = pymupdf.open(stream=payload.content_bytes, filetype="pdf")
-        except Exception as exc:
-            raise ParseError(f"Invalid or corrupted PDF: {exc}") from exc
-
-        try:
-            page_count = len(doc)
-            raw_meta: dict[str, Any] = dict(doc.metadata or {})
-            toc = doc.get_toc(simple=True) or []
-            first_page_title = _extract_first_page_title(doc)
-
-            parser_used = "pymupdf4llm"
+        pymupdf = load_pymupdf()
+        with PYMUPDF_LOCK:
             try:
-                pages = _extract_with_pymupdf4llm(doc)
-                if not any(text for _, text in pages):
+                doc = pymupdf.open(stream=payload.content_bytes, filetype="pdf")
+            except Exception as exc:
+                raise ParseError(f"Invalid or corrupted PDF: {exc}") from exc
+
+            try:
+                page_count = len(doc)
+                raw_meta: dict[str, Any] = dict(doc.metadata or {})
+                toc = doc.get_toc(simple=True) or []
+                first_page_title = _extract_first_page_title(doc)
+
+                parser_used = "pymupdf4llm"
+                try:
+                    pages = _extract_with_pymupdf4llm(doc)
+                    if not any(text for _, text in pages):
+                        pages = _extract_with_fitz_plain(doc)
+                        parser_used = "pymupdf"
+                except Exception as exc:
+                    warnings.append(f"pymupdf4llm fallback to plain PyMuPDF: {type(exc).__name__}")
                     pages = _extract_with_fitz_plain(doc)
                     parser_used = "pymupdf"
-            except Exception as exc:
-                warnings.append(f"pymupdf4llm fallback to plain PyMuPDF: {type(exc).__name__}")
-                pages = _extract_with_fitz_plain(doc)
-                parser_used = "pymupdf"
 
-            ocr_pages: list[int] = []
-            if self._ocr_engine is not None and self._ocr_engine.is_available():
-                updated_pages: list[tuple[int, str]] = []
-                for page_no, page_text in pages:
-                    if len(page_text.strip()) < 20 and len(ocr_pages) < self._max_ocr_pages and 1 <= page_no <= page_count:
-                        pix = doc[page_no - 1].get_pixmap(dpi=200)
-                        ocr_text = self._ocr_engine.extract_text(pix.tobytes("png"))
-                        if ocr_text.strip():
-                            page_text = ocr_text.strip()
-                            ocr_pages.append(page_no)
-                    updated_pages.append((page_no, page_text))
-                pages = updated_pages
-                if ocr_pages:
-                    parser_used = f"{parser_used}+{self._ocr_engine.backend_name}"
-        finally:
-            doc.close()
+                ocr_pages: list[int] = []
+                if self._ocr_engine is not None and self._ocr_engine.is_available():
+                    updated_pages: list[tuple[int, str]] = []
+                    for page_no, page_text in pages:
+                        if len(page_text.strip()) < 20 and len(ocr_pages) < self._max_ocr_pages and 1 <= page_no <= page_count:
+                            pix = doc[page_no - 1].get_pixmap(dpi=200)
+                            ocr_text = self._ocr_engine.extract_text(pix.tobytes("png"))
+                            if ocr_text.strip():
+                                page_text = ocr_text.strip()
+                                ocr_pages.append(page_no)
+                        updated_pages.append((page_no, page_text))
+                    pages = updated_pages
+                    if ocr_pages:
+                        parser_used = f"{parser_used}+{self._ocr_engine.backend_name}"
+            finally:
+                doc.close()
 
         sections: list[str] = []
         for page_no, page_text in pages:

@@ -257,8 +257,9 @@ def test_html_parser_decodes_windows_1251_and_protects_canonical_url() -> None:
 
 
 def test_pdf_parser_warns_on_multipage_scanned_empty_pdf() -> None:
-    import pymupdf
+    from research_workbench.ingestion.pymupdf_loader import load_pymupdf
 
+    pymupdf = load_pymupdf()
     empty_doc = pymupdf.open()
     for _ in range(4):
         empty_doc.new_page()
@@ -316,8 +317,9 @@ async def test_crawl4ai_supports_auth_header_and_async_task_polling() -> None:
 
 
 def test_pdf_parser_extracts_first_page_title_when_metadata_empty_and_toc_is_generic() -> None:
-    import pymupdf
+    from research_workbench.ingestion.pymupdf_loader import load_pymupdf
 
+    pymupdf = load_pymupdf()
     doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((72, 90), "Attention Is All You Need", fontsize=20)

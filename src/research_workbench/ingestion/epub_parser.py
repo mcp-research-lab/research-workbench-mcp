@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import sys
-import warnings
 from typing import Any
 
 from research_workbench.domain import (
@@ -18,14 +15,7 @@ from research_workbench.domain import (
 )
 from research_workbench.ingestion.html_parser import extract_markdown_outline
 from research_workbench.ingestion.ooxml_utils import url_filename_fallback
-
-with warnings.catch_warnings(), contextlib.redirect_stdout(sys.stderr):
-    warnings.filterwarnings(
-        "ignore",
-        message=r"builtin type (?:SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
-        category=DeprecationWarning,
-    )
-    import pymupdf
+from research_workbench.ingestion.pymupdf_loader import PYMUPDF_LOCK, load_pymupdf
 
 _SUPPORTED_EXTS = (".epub", ".fb2", ".xps")
 
@@ -65,22 +55,24 @@ class EpubDocumentParser:
 
         warnings = list(payload.warnings)
         filetype = _infer_filetype(payload.content_type, payload.final_url)
-        try:
-            doc = pymupdf.open(stream=payload.content_bytes, filetype=filetype)
-        except Exception as exc:
-            raise ParseError(f"Invalid or corrupted {filetype.upper()} document: {exc}") from exc
+        pymupdf = load_pymupdf()
+        with PYMUPDF_LOCK:
+            try:
+                doc = pymupdf.open(stream=payload.content_bytes, filetype=filetype)
+            except Exception as exc:
+                raise ParseError(f"Invalid or corrupted {filetype.upper()} document: {exc}") from exc
 
-        try:
-            page_count = len(doc)
-            raw_meta: dict[str, Any] = dict(doc.metadata or {})
-            toc = doc.get_toc(simple=True) or []
-            sections: list[str] = []
-            for idx in range(page_count):
-                text = str(doc[idx].get_text("text") or "").strip()
-                if text:
-                    sections.append(f"<!-- PAGE {idx + 1} -->\n\n{text}")
-        finally:
-            doc.close()
+            try:
+                page_count = len(doc)
+                raw_meta: dict[str, Any] = dict(doc.metadata or {})
+                toc = doc.get_toc(simple=True) or []
+                sections: list[str] = []
+                for idx in range(page_count):
+                    text = str(doc[idx].get_text("text") or "").strip()
+                    if text:
+                        sections.append(f"<!-- PAGE {idx + 1} -->\n\n{text}")
+            finally:
+                doc.close()
 
         markdown = "\n\n".join(sections).strip()
         if not markdown:

@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pymupdf
 import pytest
 
 from conftest import fake_dns_resolver, make_test_pdf_bytes
@@ -36,6 +35,7 @@ from research_workbench.ingestion import (
     chunk_document,
 )
 from research_workbench.ingestion.ooxml_utils import read_zip_member, safe_open_zip
+from research_workbench.ingestion.pymupdf_loader import load_pymupdf
 
 
 def _make_zip_bytes(entries: dict[str, str | bytes]) -> bytes:
@@ -400,6 +400,7 @@ def test_pdf_parser_optional_ocr_hook_on_scanned_pages() -> None:
             assert image_bytes.startswith(b"\x89PNG")
             return "Scanned financial clause extracted via local ONNX OCR."
 
+    pymupdf = load_pymupdf()
     doc = pymupdf.open()
     doc.new_page()
     doc.new_page()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,15 +11,8 @@ import pytest
 
 from research_workbench.app import AppContainer, build_container
 from research_workbench.config import Settings
+from research_workbench.ingestion.pymupdf_loader import load_pymupdf
 from research_workbench.retrieval import HashedNgramEmbedder, LexicalOverlapReranker
-
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message=r"builtin type (?:SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
-        category=DeprecationWarning,
-    )
-    import pymupdf
 
 
 def make_test_pdf_bytes(
@@ -30,6 +22,7 @@ def make_test_pdf_bytes(
     author: str = "Ada Researcher",
 ) -> bytes:
     """Synthesize a valid multi-page PDF document in memory using PyMuPDF."""
+    pymupdf = load_pymupdf()
     doc = pymupdf.open()
     doc.set_metadata({"title": title, "author": author, "subject": "Information Retrieval"})
     for idx, content in enumerate(pages, start=1):
